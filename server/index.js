@@ -14,20 +14,33 @@ const app = express();
 
 const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173,http://localhost:5174')
   .split(',')
-  .map((o) => o.trim());
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
 
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin) || /^http:\/\/localhost:\d+$/.test(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error('Not allowed by CORS'));
-    },
-    credentials: true,
-  })
-);
+const corsOptions = {
+  origin: (origin, callback) => {
+    const cleanOrigin = origin ? origin.replace(/\/+$/, '') : '';
+    if (
+      !cleanOrigin ||
+      allowedOrigins.includes(cleanOrigin) ||
+      /^http:\/\/localhost:\d+$/.test(cleanOrigin)
+    ) {
+      return callback(null, true);
+    }
+    console.warn('CORS blocked origin:', cleanOrigin, 'Allowed:', allowedOrigins);
+    return callback(null, false);
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+};
+
+app.use(cors(corsOptions));
 app.use(express.json());
+
+app.get('/', (_req, res) => {
+  res.json({ status: 'ok', service: 'habmate-api' });
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'habmate-api' });
