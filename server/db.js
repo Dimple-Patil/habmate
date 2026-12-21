@@ -1,36 +1,33 @@
+const { Pool } = require('pg');
 require('dotenv').config();
 
-const useLocalDb =
-  (process.env.DB_SERVER || '').toLowerCase().includes('localdb') || !process.env.DB_USER;
+const connectionString = process.env.DATABASE_URL;
 
-const sql = useLocalDb ? require('mssql/msnodesqlv8') : require('mssql');
+const isLocal =
+  (connectionString &&
+    (connectionString.includes('localhost') || connectionString.includes('127.0.0.1'))) ||
+  (!connectionString &&
+    ['localhost', '127.0.0.1'].includes(process.env.DB_SERVER || 'localhost'));
 
-const config = useLocalDb
-  ? {
-      connectionString: `Driver={ODBC Driver 17 for SQL Server};Server=${process.env.DB_SERVER || '(localdb)\\MSSQLLocalDB'};Database=${process.env.DB_NAME || 'habmate'};Trusted_Connection=yes;`,
-    }
-  : {
-      server: process.env.DB_SERVER || 'localhost',
-      port: Number(process.env.DB_PORT || 1433),
-      database: process.env.DB_NAME || 'habmate',
-      user: process.env.DB_USER,
-      password: process.env.DB_PASSWORD,
-      options: {
-        encrypt: true,
-        trustServerCertificate: true,
-      },
-    };
+const pool = connectionString
+  ? new Pool({
+      connectionString,
+      ssl: isLocal ? false : { rejectUnauthorized: false },
+    })
+  : new Pool({
+      host: process.env.PGHOST || process.env.DB_SERVER || 'localhost',
+      port: Number(process.env.PGPORT || process.env.DB_PORT || 5432),
+      database: process.env.PGDATABASE || process.env.DB_NAME || 'habmate',
+      user: process.env.PGUSER || process.env.DB_USER || 'postgres',
+      password: process.env.PGPASSWORD || process.env.DB_PASSWORD,
+      ssl: isLocal ? false : { rejectUnauthorized: false },
+    });
 
-let poolPromise;
-
-function getPool() {
-  if (!poolPromise) {
-    poolPromise = sql.connect(config);
-  }
-  return poolPromise;
+function query(text, params) {
+  return pool.query(text, params);
 }
 
 module.exports = {
-  sql,
-  getPool,
+  pool,
+  query,
 };

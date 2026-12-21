@@ -1,5 +1,5 @@
 const express = require('express');
-const { sql, getPool } = require('../db');
+const { query } = require('../db');
 const authenticateToken = require('../middleware/auth');
 
 const router = express.Router();
@@ -8,29 +8,24 @@ router.use(authenticateToken);
 // Get today's meals and water intake
 router.get('/', async (req, res) => {
   try {
-    const pool = await getPool();
-    const mealsRes = await pool
-      .request()
-      .input('user_id', sql.Int, req.user.id)
-      .query(
-        `SELECT id, slot, name, calories, protein, eaten, created_at
-         FROM dbo.meals
-         WHERE user_id = @user_id AND meal_date = CAST(GETDATE() AS DATE)
-         ORDER BY created_at DESC`
-      );
+    const mealsRes = await query(
+      `SELECT id, slot, name, calories, protein, eaten, created_at
+       FROM meals
+       WHERE user_id = $1 AND meal_date = CURRENT_DATE
+       ORDER BY created_at DESC`,
+      [req.user.id]
+    );
 
-    const waterRes = await pool
-      .request()
-      .input('user_id', sql.Int, req.user.id)
-      .query(
-        `SELECT glasses
-         FROM dbo.water_logs
-         WHERE user_id = @user_id AND log_date = CAST(GETDATE() AS DATE)`
-      );
+    const waterRes = await query(
+      `SELECT glasses
+       FROM water_logs
+       WHERE user_id = $1 AND log_date = CURRENT_DATE`,
+      [req.user.id]
+    );
 
     res.json({
-      meals: mealsRes.recordset,
-      waterGlasses: waterRes.recordset[0]?.glasses || 0,
+      meals: mealsRes.rows,
+      waterGlasses: waterRes.rows[0]?.glasses || 0,
     });
   } catch (err) {
     console.error('Get meals error:', err);
@@ -46,21 +41,20 @@ router.post('/', async (req, res) => {
   }
 
   try {
-    const pool = await getPool();
-    const result = await pool
-      .request()
-      .input('user_id', sql.Int, req.user.id)
-      .input('slot', sql.NVarChar, slot)
-      .input('name', sql.NVarChar, name.trim())
-      .input('calories', sql.Int, Math.max(0, Number(calories) || 0))
-      .input('protein', sql.Int, Math.max(0, Number(protein) || 0))
-      .query(
-        `INSERT INTO dbo.meals (user_id, slot, name, calories, protein)
-         OUTPUT INSERTED.id, INSERTED.slot, INSERTED.name, INSERTED.calories, INSERTED.protein, INSERTED.eaten, INSERTED.created_at
-         VALUES (@user_id, @slot, @name, @calories, @protein)`
-      );
+    const result = await query(
+      `INSERT INTO meals (user_id, slot, name, calories, protein)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, slot, name, calories, protein, eaten, created_at`,
+      [
+        req.user.id,
+        slot,
+        name.trim(),
+        Math.max(0, Number(calories) || 0),
+        Math.max(0, Number(protein) || 0),
+      ]
+    );
 
-    res.status(201).json({ meal: result.recordset[0] });
+    res.status(201).json({ meal: result.rows[0] });
   } catch (err) {
     console.error('Create meal error:', err);
     res.status(500).json({ error: 'Failed to add meal' });
@@ -71,44 +65,35 @@ router.post('/', async (req, res) => {
 router.patch('/:id/eaten', async (req, res) => {
   const mealId = Number(req.params.id);
   try {
-    const pool = await getPool();
-    const existing = await pool
-      .request()
-      .input('id', sql.Int, mealId)
-      .input('user_id', sql.Int, req.user.id)
-      .query('SELECT id, eaten FROM dbo.meals WHERE id = @id AND user_id = @user_id');
+    const existing = await query(
+      'SELECT id, eaten FROM meals WHERE id = $1 AND user_id = $2',
+      [mealId, req.user.id]
+    );
 
-    const meal = existing.recordset[0];
+    const meal = existing.rows[0];
     if (!meal) {
       return res.status(404).json({ error: 'Meal not found' });
     }
 
     const nextEaten = !meal.eaten;
-    const updated = await pool
-      .request()
-      .input('eaten', sql.Bit, nextEaten ? 1 : 0)
-      .input('id', sql.Int, mealId)
-      .input('user_id', sql.Int, req.user.id)
-      .query(
-        `UPDATE dbo.meals
-         SET eaten = @eaten
-         OUTPUT INSERTED.id, INSERTED.slot, INSERTED.name, INSERTED.calories, INSERTED.protein, INSERTED.eaten, INSERTED.created_at
-         WHERE id = @id AND user_id = @user_id`
-      );
+    const updated = await query(
+      `UPDATE meals
+       SET eaten = $1
+       WHERE id = $2 AND user_id = $3
+       RETURNING id, slot, name, calories, protein, eaten, created_at`,
+      [nextEaten, mealId, req.user.id]
+    );
 
     const xpDelta = nextEaten ? 5 : -5;
-    const xpRes = await pool
-      .request()
-      .input('xp_delta', sql.Int, xpDelta)
-      .input('user_id', sql.Int, req.user.id)
-      .query(
-        `UPDATE dbo.users
-         SET xp = CASE WHEN xp + @xp_delta < 0 THEN 0 ELSE xp + @xp_delta END
-         OUTPUT INSERTED.xp
-         WHERE id = @user_id`
-      );
+    const xpRes = await query(
+      `UPDATE users
+       SET xp = GREATEST(0, xp + $1)
+       WHERE id = $2
+       RETURNING xp`,
+      [xpDelta, req.user.id]
+    );
 
-    res.json({ meal: updated.recordset[0], xp: xpRes.recordset[0].xp });
+    res.json({ meal: updated.rows[0], xp: xpRes.rows[0].xp });
   } catch (err) {
     console.error('Toggle meal eaten error:', err);
     res.status(500).json({ error: 'Failed to update meal' });
@@ -119,14 +104,12 @@ router.patch('/:id/eaten', async (req, res) => {
 router.delete('/:id', async (req, res) => {
   const mealId = Number(req.params.id);
   try {
-    const pool = await getPool();
-    const result = await pool
-      .request()
-      .input('id', sql.Int, mealId)
-      .input('user_id', sql.Int, req.user.id)
-      .query('DELETE FROM dbo.meals OUTPUT DELETED.id WHERE id = @id AND user_id = @user_id');
+    const result = await query(
+      'DELETE FROM meals WHERE id = $1 AND user_id = $2 RETURNING id',
+      [mealId, req.user.id]
+    );
 
-    if (result.recordset.length === 0) {
+    if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Meal not found' });
     }
     res.json({ deletedId: mealId });
@@ -139,22 +122,16 @@ router.delete('/:id', async (req, res) => {
 // Add +1 glass (250ml) of water
 router.post('/water', async (req, res) => {
   try {
-    const pool = await getPool();
-    const result = await pool
-      .request()
-      .input('user_id', sql.Int, req.user.id)
-      .query(
-        `MERGE dbo.water_logs AS target
-         USING (SELECT @user_id AS user_id, CAST(GETDATE() AS DATE) AS log_date) AS src
-         ON target.user_id = src.user_id AND target.log_date = src.log_date
-         WHEN MATCHED THEN
-           UPDATE SET glasses = target.glasses + 1
-         WHEN NOT MATCHED THEN
-           INSERT (user_id, log_date, glasses) VALUES (@user_id, CAST(GETDATE() AS DATE), 1)
-         OUTPUT INSERTED.glasses;`
-      );
+    const result = await query(
+      `INSERT INTO water_logs (user_id, log_date, glasses)
+       VALUES ($1, CURRENT_DATE, 1)
+       ON CONFLICT (user_id, log_date)
+       DO UPDATE SET glasses = water_logs.glasses + 1
+       RETURNING glasses`,
+      [req.user.id]
+    );
 
-    res.json({ waterGlasses: result.recordset[0].glasses });
+    res.json({ waterGlasses: result.rows[0].glasses });
   } catch (err) {
     console.error('Water log error:', err);
     res.status(500).json({ error: 'Failed to log water' });

@@ -1,7 +1,7 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { sql, getPool } = require('../db');
+const { query } = require('../db');
 const authenticateToken = require('../middleware/auth');
 
 const router = express.Router();
@@ -24,30 +24,26 @@ router.post('/register', async (req, res) => {
   }
 
   try {
-    const pool = await getPool();
-    const existing = await pool
-      .request()
-      .input('email', sql.NVarChar, email.toLowerCase())
-      .input('username', sql.NVarChar, username.trim())
-      .query('SELECT id FROM dbo.users WHERE email = @email OR username = @username');
+    const normalizedEmail = email.toLowerCase();
+    const cleanUsername = username.trim();
+    const existing = await query(
+      'SELECT id FROM users WHERE email = $1 OR username = $2',
+      [normalizedEmail, cleanUsername]
+    );
 
-    if (existing.recordset.length > 0) {
+    if (existing.rows.length > 0) {
       return res.status(409).json({ error: 'Username or email already in use' });
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
-    const result = await pool
-      .request()
-      .input('username', sql.NVarChar, username.trim())
-      .input('email', sql.NVarChar, email.toLowerCase())
-      .input('password_hash', sql.NVarChar, passwordHash)
-      .query(
-        `INSERT INTO dbo.users (username, email, password_hash)
-         OUTPUT INSERTED.id, INSERTED.username, INSERTED.email, INSERTED.bio, INSERTED.xp, INSERTED.freezes, INSERTED.created_at
-         VALUES (@username, @email, @password_hash)`
-      );
+    const result = await query(
+      `INSERT INTO users (username, email, password_hash)
+       VALUES ($1, $2, $3)
+       RETURNING id, username, email, bio, xp, freezes, created_at`,
+      [cleanUsername, normalizedEmail, passwordHash]
+    );
 
-    const user = result.recordset[0];
+    const user = result.rows[0];
     const token = signToken(user);
     res.status(201).json({ user, token });
   } catch (err) {
@@ -63,13 +59,12 @@ router.post('/login', async (req, res) => {
   }
 
   try {
-    const pool = await getPool();
-    const result = await pool
-      .request()
-      .input('email', sql.NVarChar, email.toLowerCase())
-      .query('SELECT id, username, email, password_hash, bio, xp, freezes, created_at FROM dbo.users WHERE email = @email');
+    const result = await query(
+      'SELECT id, username, email, password_hash, bio, xp, freezes, created_at FROM users WHERE email = $1',
+      [email.toLowerCase()]
+    );
 
-    const user = result.recordset[0];
+    const user = result.rows[0];
     if (!user) {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
@@ -90,16 +85,15 @@ router.post('/login', async (req, res) => {
 
 router.get('/me', authenticateToken, async (req, res) => {
   try {
-    const pool = await getPool();
-    const result = await pool
-      .request()
-      .input('id', sql.Int, req.user.id)
-      .query('SELECT id, username, email, bio, xp, freezes, created_at FROM dbo.users WHERE id = @id');
+    const result = await query(
+      'SELECT id, username, email, bio, xp, freezes, created_at FROM users WHERE id = $1',
+      [req.user.id]
+    );
 
-    if (!result.recordset[0]) {
+    if (!result.rows[0]) {
       return res.status(404).json({ error: 'User not found' });
     }
-    res.json({ user: result.recordset[0] });
+    res.json({ user: result.rows[0] });
   } catch (err) {
     console.error('Me error:', err);
     res.status(500).json({ error: 'Server error' });
@@ -113,30 +107,25 @@ router.put('/profile', authenticateToken, async (req, res) => {
   }
 
   try {
-    const pool = await getPool();
-    const conflict = await pool
-      .request()
-      .input('username', sql.NVarChar, username.trim())
-      .input('id', sql.Int, req.user.id)
-      .query('SELECT id FROM dbo.users WHERE username = @username AND id <> @id');
+    const cleanUsername = username.trim();
+    const conflict = await query(
+      'SELECT id FROM users WHERE username = $1 AND id <> $2',
+      [cleanUsername, req.user.id]
+    );
 
-    if (conflict.recordset.length > 0) {
+    if (conflict.rows.length > 0) {
       return res.status(409).json({ error: 'Username is already taken' });
     }
 
-    const result = await pool
-      .request()
-      .input('username', sql.NVarChar, username.trim())
-      .input('bio', sql.NVarChar, bio.trim())
-      .input('id', sql.Int, req.user.id)
-      .query(
-        `UPDATE dbo.users
-         SET username = @username, bio = @bio
-         OUTPUT INSERTED.id, INSERTED.username, INSERTED.email, INSERTED.bio, INSERTED.xp, INSERTED.created_at
-         WHERE id = @id`
-      );
+    const result = await query(
+      `UPDATE users
+       SET username = $1, bio = $2
+       WHERE id = $3
+       RETURNING id, username, email, bio, xp, freezes, created_at`,
+      [cleanUsername, bio.trim(), req.user.id]
+    );
 
-    res.json({ user: result.recordset[0] });
+    res.json({ user: result.rows[0] });
   } catch (err) {
     console.error('Update profile error:', err);
     res.status(500).json({ error: 'Failed to update profile' });
@@ -169,31 +158,28 @@ router.post('/google', async (req, res) => {
     }
 
     const normalizedEmail = tokenInfo.email.trim().toLowerCase();
-    const pool = await getPool();
 
-    const existing = await pool
-      .request()
-      .input('email', sql.NVarChar, normalizedEmail)
-      .query(
-        'SELECT id, username, email, bio, xp, freezes, created_at FROM dbo.users WHERE email = @email'
-      );
+    const existing = await query(
+      'SELECT id, username, email, bio, xp, freezes, created_at FROM users WHERE email = $1',
+      [normalizedEmail]
+    );
 
-    let user = existing.recordset[0];
+    let user = existing.rows[0];
 
     if (!user) {
       const crypto = require('crypto');
-      const baseName = (tokenInfo.name || normalizedEmail.split('@')[0])
-        .replace(/[^a-zA-Z0-9_ ]/g, '')
-        .trim()
-        .slice(0, 30) || 'habmate_user';
+      const baseName =
+        (tokenInfo.name || normalizedEmail.split('@')[0])
+          .replace(/[^a-zA-Z0-9_ ]/g, '')
+          .trim()
+          .slice(0, 30) || 'habmate_user';
 
       let candidateUsername = baseName;
-      const nameCheck = await pool
-        .request()
-        .input('username', sql.NVarChar, candidateUsername)
-        .query('SELECT id FROM dbo.users WHERE username = @username');
+      const nameCheck = await query('SELECT id FROM users WHERE username = $1', [
+        candidateUsername,
+      ]);
 
-      if (nameCheck.recordset.length > 0) {
+      if (nameCheck.rows.length > 0) {
         candidateUsername = `${baseName}_${crypto.randomInt(100, 9999)}`;
       }
 
@@ -202,24 +188,19 @@ router.post('/google', async (req, res) => {
         10
       );
 
-      const inserted = await pool
-        .request()
-        .input('username', sql.NVarChar, candidateUsername)
-        .input('email', sql.NVarChar, normalizedEmail)
-        .input('password_hash', sql.NVarChar, randomPasswordHash)
-        .input('bio', sql.NVarChar, 'Growing with HabMate')
-        .query(
-          `INSERT INTO dbo.users (username, email, password_hash, bio)
-           OUTPUT INSERTED.id, INSERTED.username, INSERTED.email, INSERTED.bio, INSERTED.xp, INSERTED.freezes, INSERTED.created_at
-           VALUES (@username, @email, @password_hash, @bio)`
-        );
+      const inserted = await query(
+        `INSERT INTO users (username, email, password_hash, bio)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, username, email, bio, xp, freezes, created_at`,
+        [candidateUsername, normalizedEmail, randomPasswordHash, 'Growing with HabMate']
+      );
 
-      user = inserted.recordset[0];
+      user = inserted.rows[0];
     }
 
     const token = jwt.sign(
       { id: user.id, username: user.username, email: user.email },
-      process.env.JWT_SECRET,
+      process.env.JWT_SECRET || 'dev_secret_change_me',
       { expiresIn: '7d' }
     );
 

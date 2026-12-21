@@ -1,5 +1,5 @@
 const express = require('express');
-const { sql, getPool } = require('../db');
+const { query } = require('../db');
 const authenticateToken = require('../middleware/auth');
 
 const router = express.Router();
@@ -8,21 +8,17 @@ router.use(authenticateToken);
 // Get this month's savings logs & total
 router.get('/', async (req, res) => {
   try {
-    const pool = await getPool();
-    const result = await pool
-      .request()
-      .input('user_id', sql.Int, req.user.id)
-      .query(
-        `SELECT id, title, CAST(amount AS FLOAT) AS amount, log_date, created_at
-         FROM dbo.savings_logs
-         WHERE user_id = @user_id
-           AND YEAR(log_date) = YEAR(GETDATE())
-           AND MONTH(log_date) = MONTH(GETDATE())
-         ORDER BY created_at DESC`
-      );
+    const result = await query(
+      `SELECT id, title, amount::DOUBLE PRECISION AS amount, log_date, created_at
+       FROM savings_logs
+       WHERE user_id = $1
+         AND DATE_TRUNC('month', log_date) = DATE_TRUNC('month', CURRENT_DATE)
+       ORDER BY created_at DESC`,
+      [req.user.id]
+    );
 
-    const monthlyTotal = result.recordset.reduce((sum, r) => sum + (r.amount || 0), 0);
-    res.json({ logs: result.recordset, monthlyTotal });
+    const monthlyTotal = result.rows.reduce((sum, r) => sum + (r.amount || 0), 0);
+    res.json({ logs: result.rows, monthlyTotal });
   } catch (err) {
     console.error('Get savings error:', err);
     res.status(500).json({ error: 'Failed to load savings' });
@@ -37,24 +33,19 @@ router.post('/', async (req, res) => {
   }
 
   try {
-    const pool = await getPool();
-    const insertRes = await pool
-      .request()
-      .input('user_id', sql.Int, req.user.id)
-      .input('title', sql.NVarChar, title.trim())
-      .input('amount', sql.Decimal(10, 2), Math.max(0, Number(amount) || 0))
-      .query(
-        `INSERT INTO dbo.savings_logs (user_id, title, amount)
-         OUTPUT INSERTED.id, INSERTED.title, CAST(INSERTED.amount AS FLOAT) AS amount, INSERTED.log_date, INSERTED.created_at
-         VALUES (@user_id, @title, @amount)`
-      );
+    const insertRes = await query(
+      `INSERT INTO savings_logs (user_id, title, amount)
+       VALUES ($1, $2, $3)
+       RETURNING id, title, amount::DOUBLE PRECISION AS amount, log_date, created_at`,
+      [req.user.id, title.trim(), Math.max(0, Number(amount) || 0)]
+    );
 
-    const xpRes = await pool
-      .request()
-      .input('user_id', sql.Int, req.user.id)
-      .query('UPDATE dbo.users SET xp = xp + 10 OUTPUT INSERTED.xp WHERE id = @user_id');
+    const xpRes = await query(
+      'UPDATE users SET xp = xp + 10 WHERE id = $1 RETURNING xp',
+      [req.user.id]
+    );
 
-    res.status(201).json({ log: insertRes.recordset[0], xp: xpRes.recordset[0].xp });
+    res.status(201).json({ log: insertRes.rows[0], xp: xpRes.rows[0].xp });
   } catch (err) {
     console.error('Create savings log error:', err);
     res.status(500).json({ error: 'Failed to log savings' });
@@ -65,14 +56,12 @@ router.post('/', async (req, res) => {
 router.delete('/:id', async (req, res) => {
   const logId = Number(req.params.id);
   try {
-    const pool = await getPool();
-    const result = await pool
-      .request()
-      .input('id', sql.Int, logId)
-      .input('user_id', sql.Int, req.user.id)
-      .query('DELETE FROM dbo.savings_logs OUTPUT DELETED.id WHERE id = @id AND user_id = @user_id');
+    const result = await query(
+      'DELETE FROM savings_logs WHERE id = $1 AND user_id = $2 RETURNING id',
+      [logId, req.user.id]
+    );
 
-    if (result.recordset.length === 0) {
+    if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Log not found' });
     }
     res.json({ deletedId: logId });

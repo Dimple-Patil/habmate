@@ -1,5 +1,5 @@
 const express = require('express');
-const { sql, getPool } = require('../db');
+const { query } = require('../db');
 const authenticateToken = require('../middleware/auth');
 
 const router = express.Router();
@@ -8,20 +8,17 @@ router.use(authenticateToken);
 // Get workouts from the last 7 days + weekly count
 router.get('/', async (req, res) => {
   try {
-    const pool = await getPool();
-    const result = await pool
-      .request()
-      .input('user_id', sql.Int, req.user.id)
-      .query(
-        `SELECT id, title, duration_mins, calories_burned, workout_date, created_at
-         FROM dbo.workouts
-         WHERE user_id = @user_id AND workout_date >= DATEADD(DAY, -6, CAST(GETDATE() AS DATE))
-         ORDER BY created_at DESC`
-      );
+    const result = await query(
+      `SELECT id, title, duration_mins, calories_burned, workout_date, created_at
+       FROM workouts
+       WHERE user_id = $1 AND workout_date >= (CURRENT_DATE - 6)
+       ORDER BY created_at DESC`,
+      [req.user.id]
+    );
 
     res.json({
-      workouts: result.recordset,
-      weeklyCount: result.recordset.length,
+      workouts: result.rows,
+      weeklyCount: result.rows.length,
     });
   } catch (err) {
     console.error('Get workouts error:', err);
@@ -37,32 +34,29 @@ router.post('/', async (req, res) => {
   }
 
   try {
-    const pool = await getPool();
-    const insertRes = await pool
-      .request()
-      .input('user_id', sql.Int, req.user.id)
-      .input('title', sql.NVarChar, title.trim())
-      .input('duration_mins', sql.Int, Math.max(1, Number(duration_mins) || 15))
-      .input('calories_burned', sql.Int, Math.max(0, Number(calories_burned) || 0))
-      .query(
-        `INSERT INTO dbo.workouts (user_id, title, duration_mins, calories_burned)
-         OUTPUT INSERTED.id, INSERTED.title, INSERTED.duration_mins, INSERTED.calories_burned, INSERTED.workout_date, INSERTED.created_at
-         VALUES (@user_id, @title, @duration_mins, @calories_burned)`
-      );
+    const insertRes = await query(
+      `INSERT INTO workouts (user_id, title, duration_mins, calories_burned)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, title, duration_mins, calories_burned, workout_date, created_at`,
+      [
+        req.user.id,
+        title.trim(),
+        Math.max(1, Number(duration_mins) || 15),
+        Math.max(0, Number(calories_burned) || 0),
+      ]
+    );
 
-    const xpRes = await pool
-      .request()
-      .input('user_id', sql.Int, req.user.id)
-      .query(
-        `UPDATE dbo.users
-         SET xp = xp + 15
-         OUTPUT INSERTED.xp
-         WHERE id = @user_id`
-      );
+    const xpRes = await query(
+      `UPDATE users
+       SET xp = xp + 15
+       WHERE id = $1
+       RETURNING xp`,
+      [req.user.id]
+    );
 
     res.status(201).json({
-      workout: insertRes.recordset[0],
-      xp: xpRes.recordset[0].xp,
+      workout: insertRes.rows[0],
+      xp: xpRes.rows[0].xp,
     });
   } catch (err) {
     console.error('Log workout error:', err);
@@ -74,14 +68,12 @@ router.post('/', async (req, res) => {
 router.delete('/:id', async (req, res) => {
   const workoutId = Number(req.params.id);
   try {
-    const pool = await getPool();
-    const result = await pool
-      .request()
-      .input('id', sql.Int, workoutId)
-      .input('user_id', sql.Int, req.user.id)
-      .query('DELETE FROM dbo.workouts OUTPUT DELETED.id WHERE id = @id AND user_id = @user_id');
+    const result = await query(
+      'DELETE FROM workouts WHERE id = $1 AND user_id = $2 RETURNING id',
+      [workoutId, req.user.id]
+    );
 
-    if (result.recordset.length === 0) {
+    if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Workout not found' });
     }
     res.json({ deletedId: workoutId });
